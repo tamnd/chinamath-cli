@@ -1,0 +1,10 @@
+title       = "cmath"
+baseURL     = "https://chinamath-cli.tamnd.com/"
+description = "Browse Chinese academic math journals on CJOE"
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/chinamath-cli"
