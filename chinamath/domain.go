@@ -1,173 +1,319 @@
+// Package chinamath provides the kit Domain for chinamath-cli (binary: cmath).
 package chinamath
 
 import (
 	"context"
-	"net/url"
+	"errors"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes chinamath as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
-//
-//	import _ "github.com/tamnd/chinamath-cli/chinamath"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// chinamath:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone cmath binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the chinamath driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the CJOE Chinese math journals driver.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, hostnames, and binary identity.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
-		Scheme: "chinamath",
-		Hosts:  []string{Host},
+		Scheme:  "chinamath",
+		Aliases: []string{"cmath"},
+		Hosts: []string{
+			"actamath.cjoe.ac.cn",
+			"applmath.cjoe.ac.cn",
+			"computmath.cjoe.ac.cn",
+			"sysmath.cjoe.ac.cn",
+		},
 		Identity: kit.Identity{
 			Binary: "cmath",
 			Short:  "Browse Chinese academic math journals on CJOE",
-			Long: `Browse Chinese academic math journals on CJOE
+			Long: `cmath reads Chinese academic math journals hosted on the CJOE platform.
 
-cmath reads public chinamath data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
-			Site: Host,
+It fetches article metadata (title, authors, DOI, abstract, keywords)
+from open-access journal pages on *.cjoe.ac.cn over HTTPS. No account
+required; full-text PDFs require an institutional subscription.
+
+Quick start:
+  cmath journals                          list all 8 supported journals
+  cmath volumes sxxb_en                   list volumes for Acta Mathematica Sinica (EN)
+  cmath volumes sxxb_en --year 2023       volumes for 2023
+  cmath articles sxxb_en --year 2023      articles from 2023
+  cmath article sxxb_en 10.1007/s10114-024-2316-x   article detail
+  cmath search sxxb_en "stability"        keyword search`,
+			Site: "cjoe.ac.cn",
 			Repo: "https://github.com/tamnd/chinamath-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs operations onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `cmath page` and
-	// `ant get chinamath://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "journals",
+		Group:   "discover",
+		Summary: "List all supported CJOE math journals",
+	}, listJournals)
 
-	// List op: members of a page, the home of `cmath links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// chinamath://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "volumes",
+		Group:   "browse",
+		Summary: "List volumes/issues for a journal",
+		Args:    []kit.Arg{{Name: "slug", Help: "journal slug (e.g. sxxb_en, jcm, jssc)"}},
+	}, listVolumes)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "articles",
+		Group:   "browse",
+		Summary: "List articles for a journal, optionally filtered by year/volume",
+		Args:    []kit.Arg{{Name: "slug", Help: "journal slug"}},
+	}, listArticles)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "article",
+		Group:   "browse",
+		Summary: "Fetch article detail by DOI",
+		Single:  true,
+		Args: []kit.Arg{
+			{Name: "slug", Help: "journal slug"},
+			{Name: "doi", Help: "article DOI, e.g. 10.1007/s10114-024-2316-x"},
+		},
+	}, getArticle)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "search",
+		Group:   "discover",
+		Summary: "Search article titles and abstracts by keyword",
+		Args: []kit.Arg{
+			{Name: "slug", Help: "journal slug"},
+			{Name: "query", Help: "search query"},
+		},
+	}, searchArticles)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
-	if cfg.UserAgent != "" {
-		c.UserAgent = cfg.UserAgent
-	}
+	delay := DefaultDelay
 	if cfg.Rate > 0 {
-		c.Rate = cfg.Rate
+		delay = cfg.Rate
 	}
-	if cfg.Retries > 0 {
-		c.Retries = cfg.Retries
-	}
+	timeout := DefaultTimeout
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClient(delay, timeout), nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input types ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type journalsIn struct {
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type volumesIn struct {
+	Slug   string  `kit:"arg" help:"journal slug"`
+	Year   int     `kit:"flag" help:"filter by year"`
+	Client *Client `kit:"inject"`
+}
+
+type articlesIn struct {
+	Slug   string  `kit:"arg" help:"journal slug"`
+	Year   int     `kit:"flag" help:"filter by year"`
+	Volume int     `kit:"flag" name:"volume" help:"filter by volume number"`
+	Limit  int     `kit:"flag,inherit" help:"max articles to return"`
+	Client *Client `kit:"inject"`
+}
+
+type articleIn struct {
+	Slug   string  `kit:"arg" help:"journal slug"`
+	DOI    string  `kit:"arg" help:"article DOI"`
+	Client *Client `kit:"inject"`
+}
+
+type searchIn struct {
+	Slug   string  `kit:"arg" help:"journal slug"`
+	Query  string  `kit:"arg" help:"search query"`
+	Year   int     `kit:"flag" help:"restrict to year"`
+	Limit  int     `kit:"flag,inherit" help:"max results to return"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
-	if err != nil {
-		return mapErr(err)
-	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
-	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+func listJournals(_ context.Context, _ journalsIn, emit func(*Journal) error) error {
+	for _, j := range AllJournals() {
+		jCopy := j
+		if err := emit(&jCopy); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full chinamath.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized chinamath reference: %q", input)
+func listVolumes(ctx context.Context, in volumesIn, emit func(*Volume) error) error {
+	if in.Slug == "" {
+		return errs.Usage("slug is required")
 	}
-	return "page", id, nil
+	j, ok := FindJournal(in.Slug)
+	if !ok {
+		return errs.NotFound("unknown journal slug %q -- run 'cmath journals' to list available slugs", in.Slug)
+	}
+	volumes, err := in.Client.FetchVolumes(ctx, j, in.Year)
+	if err != nil {
+		return mapErr(err)
+	}
+	for i := range volumes {
+		if err := emit(&volumes[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
-func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
-		return "", errs.Usage("chinamath has no resource type %q", uriType)
+func listArticles(ctx context.Context, in articlesIn, emit func(*Article) error) error {
+	if in.Slug == "" {
+		return errs.Usage("slug is required")
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	j, ok := FindJournal(in.Slug)
+	if !ok {
+		return errs.NotFound("unknown journal slug %q", in.Slug)
+	}
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+
+	volumes, err := in.Client.FetchVolumes(ctx, j, in.Year)
+	if err != nil {
+		return mapErr(err)
+	}
+	// Filter by volume number if requested.
+	if in.Volume > 0 {
+		var filtered []Volume
+		for _, v := range volumes {
+			if v.Volume == in.Volume {
+				filtered = append(filtered, v)
+			}
+		}
+		volumes = filtered
+	}
+
+	count := 0
+	for _, vol := range volumes {
+		if count >= limit {
+			break
+		}
+		arts, err := in.Client.FetchIssueArticles(ctx, j, vol)
+		if err != nil {
+			continue
+		}
+		for i := range arts {
+			if count >= limit {
+				break
+			}
+			if err := emit(&arts[i]); err != nil {
+				return err
+			}
+			count++
+		}
+	}
+	return nil
 }
 
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
+func getArticle(ctx context.Context, in articleIn, emit func(*ArticleDetail) error) error {
+	if in.Slug == "" {
+		return errs.Usage("slug is required")
 	}
-	return strings.Trim(input, "/")
+	if in.DOI == "" {
+		return errs.Usage("doi is required")
+	}
+	j, ok := FindJournal(in.Slug)
+	if !ok {
+		return errs.NotFound("unknown journal slug %q", in.Slug)
+	}
+	detail, err := in.Client.FetchArticleDetail(ctx, j, in.DOI)
+	if err != nil {
+		return mapErr(err)
+	}
+	return emit(detail)
 }
 
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+func searchArticles(ctx context.Context, in searchIn, emit func(*Article) error) error {
+	if in.Slug == "" {
+		return errs.Usage("slug is required")
+	}
+	if in.Query == "" {
+		return errs.Usage("query is required")
+	}
+	j, ok := FindJournal(in.Slug)
+	if !ok {
+		return errs.NotFound("unknown journal slug %q", in.Slug)
+	}
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	words := strings.Fields(strings.ToLower(in.Query))
+
+	volumes, err := in.Client.FetchVolumes(ctx, j, in.Year)
+	if err != nil {
+		return mapErr(err)
+	}
+	// Limit to last 2 years by default.
+	if in.Year == 0 && len(volumes) > 8 {
+		volumes = volumes[:8]
+	}
+
+	type scored struct {
+		art   Article
+		score int
+	}
+	var results []scored
+	for _, vol := range volumes {
+		arts, err := in.Client.FetchIssueArticles(ctx, j, vol)
+		if err != nil {
+			continue
+		}
+		for _, art := range arts {
+			s := ScoreMatch(words, art.Title, "")
+			if s > 0 {
+				results = append(results, scored{art, s})
+			}
+		}
+	}
+	// Sort by score descending.
+	for i := 1; i < len(results); i++ {
+		for k := i; k > 0 && results[k].score > results[k-1].score; k-- {
+			results[k], results[k-1] = results[k-1], results[k]
+		}
+	}
+
+	count := 0
+	for _, r := range results {
+		if count >= limit {
+			break
+		}
+		artCopy := r.art
+		if err := emit(&artCopy); err != nil {
+			return err
+		}
+		count++
+	}
+	return nil
+}
+
+// mapErr converts library errors to kit error kinds.
 func mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrNotFound) {
+		return errs.NotFound("%s", err.Error())
+	}
+	if errors.Is(err, ErrInstitutionalAccess) {
+		return errs.NeedAuth("%s", err.Error())
+	}
 	return err
 }
